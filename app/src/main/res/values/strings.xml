@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">M5Core2 Sequencer</string>
+    <string name="tab_catalog">Каталог</string>
+    <string name="tab_installed">Установленные</string>
+    <string name="all_categories">Все</string>
+    <string name="uncategorized">Без категории</string>
+    <string name="btn_install">Установить</string>
+    <string name="btn_reinstall">Обновить</string>
+    <string name="btn_uninstall">Удалить</string>
+    <string name="badge_installed">Установлено</string>
+    <string name="settings_title">Подключение и облако</string>
+    <string name="btn_discover">Найти по Wi-Fi (mDNS)</string>
+    <string name="btn_save">Сохранить</string>
+    <string name="btn_cancel">Отмена</string>
+    <string name="controller_offline">Контроллер не подключён — нажмите для настройки IP</string>
+    <string name="empty_catalog">В каталоге пока нет программ. Потяните вниз для обновления.</string>
+    <string name="empty_installed">На контроллере нет установленных программ или нет связи по Wi-Fi.</string>
+</resources>
