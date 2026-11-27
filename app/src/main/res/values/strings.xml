@@ -8,6 +8,8 @@
     <string name="btn_install">Установить</string>
     <string name="btn_reinstall">Обновить</string>
     <string name="btn_uninstall">Удалить</string>
+    <string name="btn_resume">Продолжить</string>
+    <string name="btn_dismiss">Закрыть</string>
     <string name="badge_installed">Установлено</string>
     <string name="settings_title">Подключение и облако</string>
     <string name="btn_discover">Найти по Wi-Fi (mDNS)</string>
@@ -16,4 +18,6 @@
     <string name="controller_offline">Контроллер не подключён — нажмите для настройки IP</string>
     <string name="empty_catalog">В каталоге пока нет программ. Потяните вниз для обновления.</string>
     <string name="empty_installed">На контроллере нет установленных программ или нет связи по Wi-Fi.</string>
+    <string name="setting_controller_downloads_self">Контроллер качает сам</string>
+    <string name="setting_controller_downloads_self_hint">Запасной режим (медленнее, но не использует память телефона)</string>
 </resources>

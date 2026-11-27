@@ -1,14 +1,20 @@
 package com.m5core2.sequencer.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 class FirebaseCatalogClient {
 
@@ -73,7 +79,7 @@ class FirebaseCatalogClient {
                         audioList.add(
                             AudioAssetInfo(
                                 fileName = afName,
-                                sha256 = aObj.optString("sha256", ""),
+                                sha256 = aObj.optString("sha256", "").trim().lowercase(Locale.ROOT),
                                 size = aObj.optLong("size", 0L)
                             )
                         )
@@ -102,6 +108,81 @@ class FirebaseCatalogClient {
                 updatedAt = updatedAt,
                 programs = programs.sortedBy { it.name.lowercase() }
             )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Streams a file from Firebase Cloud Storage directly into [destFile] via a temporary .part file.
+     * Supports cooperative coroutine cancellation and periodic byte progress callbacks.
+     */
+    suspend fun downloadObjectToFile(
+        baseDownloadUrl: String,
+        objectPath: String,
+        destFile: File,
+        onBytesProgress: (bytesReadSoFar: Long, contentLength: Long) -> Unit
+    ): Long = withContext(Dispatchers.IO) {
+        val urlStr = buildObjectUrl(baseDownloadUrl, objectPath, noCache = false)
+        destFile.parentFile?.mkdirs()
+        val partFile = File(destFile.parentFile, "${destFile.name}.part")
+        if (partFile.exists()) partFile.delete()
+
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+        }
+
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.let {
+                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                }.orEmpty()
+                throw IllegalStateException("Ошибка скачивания $objectPath ($code): ${errBody.ifBlank { conn.responseMessage }}")
+            }
+
+            val totalLen = conn.contentLengthLong
+            var downloaded = 0L
+            var lastEmitMs = 0L
+            val buf = ByteArray(64 * 1024)
+
+            conn.inputStream.use { input ->
+                BufferedOutputStream(FileOutputStream(partFile), 64 * 1024).use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 150L) {
+                            lastEmitMs = now
+                            onBytesProgress(downloaded, totalLen)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (totalLen > 0L && downloaded != totalLen) {
+                partFile.delete()
+                throw IllegalStateException("Скачивание прервалось: получено $downloaded из $totalLen байт ($objectPath)")
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                partFile.delete()
+            }
+
+            onBytesProgress(downloaded, if (totalLen > 0L) totalLen else downloaded)
+            downloaded
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            throw t
         } finally {
             conn.disconnect()
         }

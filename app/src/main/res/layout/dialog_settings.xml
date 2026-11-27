@@ -1,79 +1,107 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:padding="20dp">
+    android:layout_height="wrap_content">
 
-    <TextView
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="IP-адрес или хост контроллера M5Core2"
-        android:textColor="@color/text_secondary"
-        android:textSize="12sp" />
+        android:orientation="vertical"
+        android:padding="20dp">
 
-    <EditText
-        android:id="@+id/etControllerHost"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:hint="192.168.1.50 или m5sequencer.local"
-        android:inputType="textUri"
-        android:singleLine="true"
-        android:textColor="@color/text_primary" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="IP-адрес или хост контроллера M5Core2"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:text="Порт HTTP API (по умолчанию 80)"
-        android:textColor="@color/text_secondary"
-        android:textSize="12sp" />
+        <EditText
+            android:id="@+id/etControllerHost"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:hint="192.168.1.50 или m5sequencer.local"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textColor="@color/text_primary" />
 
-    <EditText
-        android:id="@+id/etControllerPort"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:hint="80"
-        android:inputType="number"
-        android:singleLine="true"
-        android:textColor="@color/text_primary" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Порт HTTP API (по умолчанию 80)"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
 
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnDiscoverMdns"
-        style="@style/Widget.Material3.Button.TonalButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:text="@string/btn_discover"
-        android:textAllCaps="false" />
+        <EditText
+            android:id="@+id/etControllerPort"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:hint="80"
+            android:inputType="number"
+            android:singleLine="true"
+            android:textColor="@color/text_primary" />
 
-    <TextView
-        android:id="@+id/tvDiscoverStatus"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:textColor="@color/text_secondary"
-        android:textSize="11sp"
-        android:visibility="gone" />
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnDiscoverMdns"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/btn_discover"
+            android:textAllCaps="false" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:text="Firebase Storage Bucket"
-        android:textColor="@color/text_secondary"
-        android:textSize="12sp" />
+        <TextView
+            android:id="@+id/tvDiscoverStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="@color/text_secondary"
+            android:textSize="11sp"
+            android:visibility="gone" />
 
-    <EditText
-        android:id="@+id/etFirebaseBucket"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:hint="sequencer-69e14.firebasestorage.app"
-        android:inputType="textUri"
-        android:singleLine="true"
-        android:textColor="@color/text_primary" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Firebase Storage Bucket"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
 
-</LinearLayout>
+        <EditText
+            android:id="@+id/etFirebaseBucket"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:hint="sequencer-69e14.firebasestorage.app"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textColor="@color/text_primary" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="12dp"
+            android:background="@color/border_subtle" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchControllerDownloadsSelf"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/setting_controller_downloads_self"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="@string/setting_controller_downloads_self_hint"
+            android:textColor="@color/text_secondary"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+</ScrollView>

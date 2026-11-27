@@ -24,6 +24,10 @@ class Prefs(context: Context) {
             prefs.edit().putString(KEY_BUCKET, clean).apply()
         }
 
+    var controllerDownloadsSelf: Boolean
+        get() = prefs.getBoolean(KEY_CONTROLLER_DOWNLOADS_SELF, false)
+        set(value) = prefs.edit().putBoolean(KEY_CONTROLLER_DOWNLOADS_SELF, value).apply()
+
     companion object {
         const val DEFAULT_HOST = "m5sequencer.local"
         const val DEFAULT_PORT = 80
@@ -32,5 +36,6 @@ class Prefs(context: Context) {
         private const val KEY_HOST = "controller_host"
         private const val KEY_PORT = "controller_port"
         private const val KEY_BUCKET = "firebase_bucket"
+        private const val KEY_CONTROLLER_DOWNLOADS_SELF = "controller_downloads_self"
     }
 }

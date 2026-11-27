@@ -79,7 +79,7 @@
         android:layout_height="1dp"
         android:background="@color/border_subtle" />
 
-    <!-- Controller Active Download / Uninstall Progress Banner -->
+    <!-- Active Download / Upload / Error Progress Banner -->
     <LinearLayout
         android:id="@+id/progressBanner"
         android:layout_width="match_parent"
@@ -102,7 +102,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="Контроллер скачивает программу..."
+                android:text="Скачивание на телефон"
                 android:textColor="@color/accent_emerald"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -121,11 +121,11 @@
             android:id="@+id/tvProgressDetail"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="3dp"
             android:text=""
             android:textColor="@color/text_secondary"
-            android:textSize="11sp"
-            android:maxLines="1"
+            android:textSize="11.5sp"
+            android:maxLines="3"
             android:ellipsize="end" />
 
         <ProgressBar
@@ -137,6 +137,57 @@
             android:max="100"
             android:progress="0"
             android:progressTint="@color/accent_emerald" />
+
+        <LinearLayout
+            android:id="@+id/progressActionsRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="end"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnDismissError"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:text="@string/btn_dismiss"
+                android:textAllCaps="false"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnResumeTransfer"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="8dp"
+                android:text="@string/btn_resume"
+                android:textAllCaps="false"
+                android:textSize="12sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                app:cornerRadius="8dp"
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCancelTransfer"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="8dp"
+                android:text="@string/btn_cancel"
+                android:textAllCaps="false"
+                android:textColor="@color/accent_red"
+                android:textSize="12sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                app:strokeColor="@color/accent_red"
+                app:cornerRadius="8dp"
+                android:visibility="gone" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Category Filter Strip (visible on Catalog tab) -->
