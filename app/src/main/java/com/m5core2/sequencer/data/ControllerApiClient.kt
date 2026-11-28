@@ -1,13 +1,15 @@
 package com.m5core2.sequencer.data
 
 import android.content.Context
+import android.net.Network
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
@@ -73,21 +75,24 @@ class ControllerApiClient(private val appContext: Context) {
         urlString: String,
         jsonBody: JSONObject? = null,
         connectTimeoutMs: Int = 5_000,
-        readTimeoutMs: Int = 8_000
+        readTimeoutMs: Int = 8_000,
+        cachedNetwork: Network? = null,
+        keepAlive: Boolean = false
     ): String {
-        val conn = NetworkUtils.openControllerConnection(appContext, URL(urlString)).apply {
+        val conn = NetworkUtils.openControllerConnection(appContext, URL(urlString), cachedNetwork).apply {
             requestMethod = method
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             useCaches = false
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("Connection", "close")
+            setRequestProperty("Connection", if (keepAlive) "keep-alive" else "close")
             if (jsonBody != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
         }
 
+        var succeeded = false
         try {
             if (jsonBody != null) {
                 val bytes = jsonBody.toString().toByteArray(Charsets.UTF_8)
@@ -105,9 +110,12 @@ class ControllerApiClient(private val appContext: Context) {
             if (code !in 200..299) {
                 parseAndThrowApiError(code, body, conn.responseMessage)
             }
+            succeeded = true
             return body
         } finally {
-            conn.disconnect()
+            if (!keepAlive || !succeeded) {
+                conn.disconnect()
+            }
         }
     }
 
@@ -149,8 +157,14 @@ class ControllerApiClient(private val appContext: Context) {
         list.sortedBy { it.name.lowercase() }
     }
 
-    suspend fun getStatus(host: String, port: Int): ControllerTaskStatus = withContext(Dispatchers.IO) {
-        val raw = executeJsonRequest("GET", buildUrl(host, port, "/api/status"), connectTimeoutMs = 4_000, readTimeoutMs = 4_000)
+    suspend fun getStatus(host: String, port: Int, cachedNetwork: Network? = null): ControllerTaskStatus = withContext(Dispatchers.IO) {
+        val raw = executeJsonRequest(
+            method = "GET",
+            urlString = buildUrl(host, port, "/api/status"),
+            connectTimeoutMs = 4_000,
+            readTimeoutMs = 4_000,
+            cachedNetwork = cachedNetwork
+        )
         val json = JSONObject(raw)
         ControllerTaskStatus(
             state = json.optString("state", "idle"),
@@ -205,7 +219,7 @@ class ControllerApiClient(private val appContext: Context) {
         executeJsonRequest("POST", buildUrl(host, port, "/api/uninstall"), jsonBody = payload, connectTimeoutMs = 5_000, readTimeoutMs = 10_000)
     }
 
-    // ================= NEW v4.32 UPLOAD SESSION ENDPOINTS =================
+    // ================= v4.32+ UPLOAD SESSION ENDPOINTS =================
 
     suspend fun uploadStart(
         host: String,
@@ -214,7 +228,8 @@ class ControllerApiClient(private val appContext: Context) {
         programSize: Long,
         audioFiles: List<AudioAssetInfo>,
         image: String?,
-        imageSize: Long?
+        imageSize: Long?,
+        cachedNetwork: Network? = null
     ): UploadStartResponse = withContext(Dispatchers.IO) {
         val audioArr = JSONArray()
         for (af in audioFiles) {
@@ -242,7 +257,9 @@ class ControllerApiClient(private val appContext: Context) {
             urlString = buildUrl(host, port, "/api/upload/start"),
             jsonBody = payload,
             connectTimeoutMs = 6_000,
-            readTimeoutMs = 15_000
+            readTimeoutMs = 15_000,
+            cachedNetwork = cachedNetwork,
+            keepAlive = true
         )
 
         val root = JSONObject(raw)
@@ -266,7 +283,10 @@ class ControllerApiClient(private val appContext: Context) {
 
     /**
      * Sends a single binary chunk via PUT /api/upload/chunk.
-     * Uses fixed Content-Length (no chunked transfer-encoding, no multipart) and 30s timeout.
+     * - Fixed Content-Length (no chunked transfer-encoding, no multipart), 30s read timeout.
+     * - Uses HTTP/1.1 keep-alive (if supported by controller) + pre-resolved IP & cached Wi-Fi Network
+     *   for near-zero inter-chunk delay.
+     * - Writes in 64 KiB slices with cooperative cancellation check.
      */
     suspend fun uploadChunk(
         host: String,
@@ -276,7 +296,8 @@ class ControllerApiClient(private val appContext: Context) {
         name: String,
         offset: Long,
         chunkBytes: ByteArray,
-        chunkLength: Int
+        chunkLength: Int,
+        cachedNetwork: Network? = null
     ): UploadChunkResponse = withContext(Dispatchers.IO) {
         val query = "session=${encodeQueryComponent(session)}" +
             "&kind=${encodeQueryComponent(kind)}" +
@@ -284,21 +305,29 @@ class ControllerApiClient(private val appContext: Context) {
             "&offset=$offset"
         val urlStr = buildUrl(host, port, "/api/upload/chunk?$query")
 
-        val conn = NetworkUtils.openControllerConnection(appContext, URL(urlStr)).apply {
+        val conn = NetworkUtils.openControllerConnection(appContext, URL(urlStr), cachedNetwork).apply {
             requestMethod = "PUT"
-            connectTimeout = 10_000
+            connectTimeout = 8_000
             readTimeout = 30_000
             doOutput = true
             useCaches = false
             setFixedLengthStreamingMode(chunkLength)
             setRequestProperty("Content-Type", "application/octet-stream")
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("Connection", "close")
+            setRequestProperty("Connection", "keep-alive")
         }
 
+        var succeeded = false
         try {
             conn.outputStream.use { os ->
-                os.write(chunkBytes, 0, chunkLength)
+                var written = 0
+                val sliceSize = 64 * 1024
+                while (written < chunkLength) {
+                    currentCoroutineContext().ensureActive()
+                    val step = minOf(sliceSize, chunkLength - written)
+                    os.write(chunkBytes, written, step)
+                    written += step
+                }
                 os.flush()
             }
 
@@ -312,19 +341,35 @@ class ControllerApiClient(private val appContext: Context) {
             }
 
             val obj = JSONObject(body)
+            succeeded = true
             UploadChunkResponse(
                 received = obj.optLong("received", offset + chunkLength),
                 size = obj.optLong("size", 0L),
                 complete = obj.optBoolean("complete", false)
             )
         } finally {
-            conn.disconnect()
+            // Only force-close socket on errors so healthy HTTP/1.1 connections can be reused
+            if (!succeeded) {
+                conn.disconnect()
+            }
         }
     }
 
-    suspend fun uploadStatus(host: String, port: Int, session: String): UploadStatusResponse = withContext(Dispatchers.IO) {
+    suspend fun uploadStatus(
+        host: String,
+        port: Int,
+        session: String,
+        cachedNetwork: Network? = null
+    ): UploadStatusResponse = withContext(Dispatchers.IO) {
         val urlStr = buildUrl(host, port, "/api/upload/status?session=${encodeQueryComponent(session)}")
-        val raw = executeJsonRequest("GET", urlStr, connectTimeoutMs = 5_000, readTimeoutMs = 10_000)
+        val raw = executeJsonRequest(
+            method = "GET",
+            urlString = urlStr,
+            connectTimeoutMs = 5_000,
+            readTimeoutMs = 10_000,
+            cachedNetwork = cachedNetwork,
+            keepAlive = true
+        )
         val root = JSONObject(raw)
         val arr = root.optJSONArray("files") ?: JSONArray()
         val files = mutableListOf<UploadStatusFile>()
@@ -342,25 +387,37 @@ class ControllerApiClient(private val appContext: Context) {
         UploadStatusResponse(session = root.optString("session", session), files = files)
     }
 
-    suspend fun uploadFinish(host: String, port: Int, session: String) = withContext(Dispatchers.IO) {
+    suspend fun uploadFinish(
+        host: String,
+        port: Int,
+        session: String,
+        cachedNetwork: Network? = null
+    ) = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply { put("session", session) }
         executeJsonRequest(
             method = "POST",
             urlString = buildUrl(host, port, "/api/upload/finish"),
             jsonBody = payload,
             connectTimeoutMs = 5_000,
-            readTimeoutMs = 15_000
+            readTimeoutMs = 15_000,
+            cachedNetwork = cachedNetwork
         )
     }
 
-    suspend fun uploadCancel(host: String, port: Int, session: String) = withContext(Dispatchers.IO) {
+    suspend fun uploadCancel(
+        host: String,
+        port: Int,
+        session: String,
+        cachedNetwork: Network? = null
+    ) = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply { put("session", session) }
         executeJsonRequest(
             method = "POST",
             urlString = buildUrl(host, port, "/api/upload/cancel"),
             jsonBody = payload,
             connectTimeoutMs = 4_000,
-            readTimeoutMs = 6_000
+            readTimeoutMs = 6_000,
+            cachedNetwork = cachedNetwork
         )
     }
 }

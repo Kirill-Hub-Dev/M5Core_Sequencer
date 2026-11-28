@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -19,6 +20,7 @@ import com.m5core2.sequencer.R
 import com.m5core2.sequencer.data.AudioAssetInfo
 import com.m5core2.sequencer.data.ControllerApiClient
 import com.m5core2.sequencer.data.ControllerApiException
+import com.m5core2.sequencer.data.ControllerDiscovery
 import com.m5core2.sequencer.data.FirebaseCatalogClient
 import com.m5core2.sequencer.data.FormatUtils
 import com.m5core2.sequencer.data.NetworkUtils
@@ -27,11 +29,14 @@ import com.m5core2.sequencer.data.UploadNeedItem
 import com.m5core2.sequencer.data.UploadStartResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -39,6 +44,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
@@ -46,6 +54,7 @@ class ProgramTransferService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var controllerClient: ControllerApiClient
+    private lateinit var discovery: ControllerDiscovery
     private val firebaseClient = FirebaseCatalogClient()
 
     private var transferJob: Job? = null
@@ -57,10 +66,13 @@ class ProgramTransferService : Service() {
     private var activeSessionId: String? = null
 
     @Volatile
-    private var activeHost: String = ""
+    private var activeTargetHost: String = ""
 
     @Volatile
     private var activePort: Int = 80
+
+    @Volatile
+    private var activeWifiNetwork: Network? = null
 
     @Volatile
     private var activeCacheDir: File? = null
@@ -68,6 +80,7 @@ class ProgramTransferService : Service() {
     override fun onCreate() {
         super.onCreate()
         controllerClient = ControllerApiClient(applicationContext)
+        discovery = ControllerDiscovery(applicationContext)
         ensureNotificationChannel()
     }
 
@@ -113,8 +126,9 @@ class ProgramTransferService : Service() {
     private fun cancelCurrentTransfer() {
         val jobToCancel = transferJob
         val sessionToCancel = activeSessionId
-        val host = activeHost
+        val host = activeTargetHost
         val port = activePort
+        val net = activeWifiNetwork
         val cacheDirToClean = activeCacheDir
 
         activeSessionId = null
@@ -124,7 +138,7 @@ class ProgramTransferService : Service() {
             withContext(NonCancellable) {
                 if (!sessionToCancel.isNullOrBlank() && host.isNotBlank()) {
                     runCatching {
-                        controllerClient.uploadCancel(host, port, sessionToCancel)
+                        controllerClient.uploadCancel(host, port, sessionToCancel, net)
                     }
                 }
                 if (cacheDirToClean != null) {
@@ -146,7 +160,7 @@ class ProgramTransferService : Service() {
     private fun launchTransfer(req: TransferRequest) {
         if (transferJob?.isActive == true) return
 
-        activeHost = req.host
+        activeTargetHost = req.host
         activePort = req.port
         activeSessionId = null
         val programCacheDir = getProgramCacheDir(req.program.fileName)
@@ -157,12 +171,11 @@ class ProgramTransferService : Service() {
             try {
                 runTransferPipeline(req, programCacheDir)
             } catch (ce: CancellationException) {
-                // Handled by cancelCurrentTransfer() or service teardown
                 val session = activeSessionId
                 activeSessionId = null
                 if (!session.isNullOrBlank()) {
                     withContext(NonCancellable) {
-                        runCatching { controllerClient.uploadCancel(req.host, req.port, session) }
+                        runCatching { controllerClient.uploadCancel(activeTargetHost, req.port, session, activeWifiNetwork) }
                     }
                 }
                 clearProgramCache(programCacheDir)
@@ -209,6 +222,26 @@ class ProgramTransferService : Service() {
         val verifiedAudioMeta: List<AudioAssetInfo>
     )
 
+    private data class PrefetchedChunk(
+        val offset: Long,
+        val length: Int,
+        val buffer: ByteArray
+    )
+
+    private suspend fun refreshResolvedTarget(rawHost: String): Pair<String, Network?> {
+        val wifiNet = NetworkUtils.findWifiNetwork(applicationContext)
+        activeWifiNetwork = wifiNet
+        var resolved = NetworkUtils.resolveHostToIpv4(applicationContext, rawHost, wifiNet)
+        if (!NetworkUtils.isIpv4Literal(resolved) && resolved.endsWith(".local", ignoreCase = true)) {
+            val found = discovery.discoverFirst(timeoutMs = 3_000L)
+            if (found != null && found.host.isNotBlank()) {
+                resolved = found.host
+            }
+        }
+        activeTargetHost = resolved
+        return resolved to wifiNet
+    }
+
     private suspend fun runTransferPipeline(req: TransferRequest, cacheDir: File) {
         val program = req.program
         val baseUrl = req.manifest.baseDownloadUrl
@@ -216,11 +249,14 @@ class ProgramTransferService : Service() {
         // ================= STAGE 1: DOWNLOAD TO PHONE CACHE =================
         val prepared = downloadAllFilesToPhoneCache(req, cacheDir, baseUrl)
 
-        // ================= STAGE 2: UPLOAD SESSION TO CONTROLLER =================
-        var startResp = openUploadSessionWithRetry(req, prepared)
+        // ================= STAGE 2: RESOLVE CONTROLLER IP ONCE & UPLOAD =================
+        // Resolving m5sequencer.local -> numeric IPv4 once removes ~1s per-chunk mDNS lookup latency
+        // and prevents spurious UnknownHostException pauses during transfer.
+        refreshResolvedTarget(req.host)
+
+        val startResp = openUploadSessionWithRetry(req, prepared)
         activeSessionId = startResp.session
 
-        // Upload all files requested in need (handles 404 session expiry, 409 offset mismatch, 422 sha mismatch, 503 low memory, network drops)
         uploadAllNeededFiles(req, prepared, startResp)
 
         // ================= STAGE 3: FINISH & POLL /api/status =================
@@ -315,7 +351,7 @@ class ProgramTransferService : Service() {
 
         emitDownloadProgress(program.fileName, 0L, 1L)
 
-        // 1. Download program JSON (if resume & already cached, fallback to cache if network unreachable)
+        // 1. Download program JSON
         if (!(req.isResume && progLocal.exists() && progLocal.length() > 0L)) {
             coroutineContext.ensureActive()
             try {
@@ -352,13 +388,12 @@ class ProgramTransferService : Service() {
             }
         }
 
-        // 3. Download and verify each audio file with SHA-256
+        // 3. Download and verify each audio file with full-file SHA-256
         val verifiedMeta = mutableListOf<AudioAssetInfo>()
         for (af in program.audioFiles) {
             coroutineContext.ensureActive()
             val localAudio = audioLocalMap[af.fileName]!!
 
-            // Check if already cached and SHA-256 matches
             var verifiedHash: String? = null
             if (localAudio.exists() && localAudio.length() > 0L && (af.size <= 0L || localAudio.length() == af.size)) {
                 emitDownloadProgress("Проверка кеша: ${af.fileName}", 0L, localAudio.length())
@@ -433,16 +468,20 @@ class ProgramTransferService : Service() {
         while (true) {
             coroutineContext.ensureActive()
             waitForWifiIfDisconnected(req.program.name, req.program.fileName)
+            if (activeWifiNetwork == null || !NetworkUtils.isIpv4Literal(activeTargetHost)) {
+                refreshResolvedTarget(req.host)
+            }
 
             try {
                 return controllerClient.uploadStart(
-                    host = req.host,
+                    host = activeTargetHost,
                     port = req.port,
                     fileName = req.program.fileName,
                     programSize = prepared.programFile.length(),
                     audioFiles = prepared.verifiedAudioMeta,
                     image = if (prepared.imageFile != null) req.program.image else null,
-                    imageSize = prepared.imageFile?.length()
+                    imageSize = prepared.imageFile?.length(),
+                    cachedNetwork = activeWifiNetwork
                 )
             } catch (apiEx: ControllerApiException) {
                 when (apiEx.httpCode) {
@@ -473,16 +512,24 @@ class ProgramTransferService : Service() {
                         keepCache = true
                     )
                 }
-                delay(2_000L)
+                refreshResolvedTarget(req.host)
+                delay(1_500L)
             }
         }
     }
 
+    /**
+     * Pipelined double-buffered upload loop:
+     * - Keeps one RandomAccessFile open per file and prefetches the next chunk into a second buffer
+     *   concurrently while the current chunk is transmitted over Wi-Fi.
+     * - Sends the next chunk immediately upon receiving HTTP 200 OK (using resp.received).
+     * - Calls GET /api/upload/status ONLY on real I/O errors after bytes may have reached the controller.
+     */
     private suspend fun uploadAllNeededFiles(
         req: TransferRequest,
         prepared: PreparedLocalFiles,
         initialStart: UploadStartResponse
-    ) {
+    ) = coroutineScope {
         var session = initialStart.session
         var chunkMax = initialStart.chunkMax.coerceIn(4096, 2 * 1024 * 1024)
         var needList = initialStart.need
@@ -495,7 +542,6 @@ class ProgramTransferService : Service() {
 
         val initialOffsetSum = receivedByKey.values.sum()
         val uploadStartWallMs = System.currentTimeMillis()
-        var sessionBytesTransferred = 0L
 
         fun emitUploadProgress(currentFile: String, customDetail: String? = null) {
             val totalDone = receivedByKey.values.sum().coerceAtMost(totalBytesToSend)
@@ -536,47 +582,218 @@ class ProgramTransferService : Service() {
             var offset = (receivedByKey[key] ?: item.offset).coerceIn(0L, fileSize)
             var consecutiveNoProgress = 0
             var lowMemRetries = 0
-            val chunkBuf = ByteArray(chunkMax)
+            var restartOuterLoop = false
+
+            // Two buffers for zero-stall double-buffered disk prefetching
+            var activeBuf = ByteArray(chunkMax)
+            var spareBuf = ByteArray(chunkMax)
 
             emitUploadProgress(item.fileName)
 
-            while (offset < fileSize) {
-                coroutineContext.ensureActive()
-                val toRead = minOf(chunkMax.toLong(), fileSize - offset).toInt()
-                RandomAccessFile(localFile, "r").use { raf ->
-                    raf.seek(offset)
-                    raf.readFully(chunkBuf, 0, toRead)
+            RandomAccessFile(localFile, "r").use { raf ->
+                var readyOffset = -1L
+                var readyLen = 0
+                var prefetchJob: Deferred<PrefetchedChunk?>? = null
+
+                fun readSyncIntoActive(targetOffset: Long): Int {
+                    val len = minOf(chunkMax.toLong(), fileSize - targetOffset).toInt()
+                    raf.seek(targetOffset)
+                    raf.readFully(activeBuf, 0, len)
+                    readyOffset = targetOffset
+                    readyLen = len
+                    return len
                 }
 
-                try {
-                    val resp = controllerClient.uploadChunk(
-                        host = req.host,
-                        port = req.port,
-                        session = session,
-                        kind = item.kind,
-                        name = item.fileName,
-                        offset = offset,
-                        chunkBytes = chunkBuf,
-                        chunkLength = toRead
-                    )
+                suspend fun drainPrefetch(): PrefetchedChunk? {
+                    val job = prefetchJob
+                    prefetchJob = null
+                    return if (job != null) {
+                        runCatching { job.await() }.getOrNull()
+                    } else null
+                }
 
-                    val prevOffset = offset
-                    offset = resp.received.coerceIn(0L, fileSize)
-                    receivedByKey[key] = offset
-                    if (offset > prevOffset) {
-                        sessionBytesTransferred += (offset - prevOffset)
-                        consecutiveNoProgress = 0
-                        lowMemRetries = 0
+                while (offset < fileSize) {
+                    coroutineContext.ensureActive()
+
+                    // Ensure activeBuf holds the exact bytes at [offset]
+                    val toRead = if (readyOffset == offset && readyLen > 0) {
+                        readyLen
+                    } else {
+                        drainPrefetch()
+                        readSyncIntoActive(offset)
                     }
-                    emitUploadProgress(item.fileName)
-                } catch (apiEx: ControllerApiException) {
-                    when (apiEx.httpCode) {
-                        400 -> {
-                            throw TransferFatalException(apiEx.userMessage, canResume = false, keepCache = true)
+
+                    // Overlap disk read of the NEXT chunk with the network PUT of the CURRENT chunk
+                    val expectedNextOffset = offset + toRead
+                    if (expectedNextOffset < fileSize) {
+                        val nextLen = minOf(chunkMax.toLong(), fileSize - expectedNextOffset).toInt()
+                        val targetBuf = spareBuf
+                        prefetchJob = async(Dispatchers.IO) {
+                            raf.seek(expectedNextOffset)
+                            raf.readFully(targetBuf, 0, nextLen)
+                            PrefetchedChunk(expectedNextOffset, nextLen, targetBuf)
                         }
-                        404 -> {
-                            // Session expired or unknown -> re-call start and resume from returned offset
-                            emitUploadProgress(item.fileName, "Сессия истекла — переоткрытие...")
+                    } else {
+                        prefetchJob = null
+                    }
+
+                    try {
+                        val resp = controllerClient.uploadChunk(
+                            host = activeTargetHost,
+                            port = req.port,
+                            session = session,
+                            kind = item.kind,
+                            name = item.fileName,
+                            offset = offset,
+                            chunkBytes = activeBuf,
+                            chunkLength = toRead,
+                            cachedNetwork = activeWifiNetwork
+                        )
+
+                        val prevOffset = offset
+                        offset = resp.received.coerceIn(0L, fileSize)
+                        receivedByKey[key] = offset
+                        if (offset > prevOffset) {
+                            consecutiveNoProgress = 0
+                            lowMemRetries = 0
+                        }
+
+                        // Collect prefetched next buffer immediately; if offset matches, swap buffers in O(1)!
+                        val prefetched = drainPrefetch()
+                        if (prefetched != null && prefetched.offset == offset) {
+                            val oldActive = activeBuf
+                            activeBuf = prefetched.buffer
+                            spareBuf = oldActive
+                            readyOffset = prefetched.offset
+                            readyLen = prefetched.length
+                        } else {
+                            readyOffset = -1L
+                            readyLen = 0
+                        }
+
+                        emitUploadProgress(item.fileName)
+                    } catch (apiEx: ControllerApiException) {
+                        drainPrefetch()
+                        readyOffset = -1L
+                        readyLen = 0
+
+                        when (apiEx.httpCode) {
+                            400 -> {
+                                throw TransferFatalException(apiEx.userMessage, canResume = false, keepCache = true)
+                            }
+                            404 -> {
+                                emitUploadProgress(item.fileName, "Сессия истекла — переоткрытие...")
+                                val restarted = openUploadSessionWithRetry(req, prepared)
+                                session = restarted.session
+                                activeSessionId = session
+                                chunkMax = restarted.chunkMax.coerceIn(4096, 2 * 1024 * 1024)
+                                needList = restarted.need
+                                receivedByKey.clear()
+                                for (n in needList) {
+                                    receivedByKey[fileKey(n.kind, n.fileName)] = n.offset.coerceIn(0L, n.size)
+                                }
+                                restartOuterLoop = true
+                                break
+                            }
+                            409 -> {
+                                if (apiEx.errorCode.equals("Offset mismatch", ignoreCase = true) && apiEx.expectedOffset != null) {
+                                    val exp = apiEx.expectedOffset.coerceIn(0L, fileSize)
+                                    offset = exp
+                                    receivedByKey[key] = exp
+                                    consecutiveNoProgress++
+                                    if (consecutiveNoProgress > 5) {
+                                        throw TransferFatalException(
+                                            "Постоянное расхождение смещения при передаче ${item.fileName}",
+                                            canResume = true,
+                                            keepCache = true
+                                        )
+                                    }
+                                } else {
+                                    throw TransferFatalException(
+                                        apiEx.userMessage.ifBlank { "Контроллер занят" },
+                                        canResume = true,
+                                        keepCache = true
+                                    )
+                                }
+                            }
+                            422 -> {
+                                // SHA256 mismatch on controller -> reset local offset to 0; retry once, then error
+                                offset = 0L
+                                receivedByKey[key] = 0L
+                                if (shaRetryUsed.contains(key)) {
+                                    emitUploadProgress(item.fileName, "Ошибка SHA-256: ${item.fileName}")
+                                    throw TransferFatalException(
+                                        apiEx.userMessage.ifBlank { "Ошибка контрольной суммы SHA-256 при передаче ${item.fileName}" },
+                                        canResume = true,
+                                        keepCache = true
+                                    )
+                                }
+                                shaRetryUsed.add(key)
+                                emitUploadProgress(item.fileName, "Ошибка SHA-256 — повтор передачи ${item.fileName} с байта 0...")
+                            }
+                            503 -> {
+                                lowMemRetries++
+                                if (lowMemRetries > 3) {
+                                    throw TransferFatalException(
+                                        apiEx.userMessage.ifBlank { "Не хватает памяти на контроллере" },
+                                        canResume = true,
+                                        keepCache = true
+                                    )
+                                }
+                                emitUploadProgress(item.fileName, "Контроллер освобождает память (повтор через 5 с)...")
+                                delay(5_000L)
+                            }
+                            507 -> {
+                                throw TransferFatalException(formatNoSpaceError(apiEx), canResume = false, keepCache = true)
+                            }
+                            else -> {
+                                throw TransferFatalException(apiEx.userMessage, canResume = true, keepCache = true)
+                            }
+                        }
+                    } catch (io: IOException) {
+                        drainPrefetch()
+
+                        // If Wi-Fi dropped, wait for reconnection and re-bind Network + IPv4
+                        if (!NetworkUtils.isWifiConnected(applicationContext)) {
+                            emitUploadProgress(item.fileName, "Wi-Fi отключён — ожидание переподключения...")
+                            val reconnected = waitForWifiIfDisconnected(req.program.name, req.program.fileName)
+                            if (!reconnected) {
+                                throw TransferFatalException(
+                                    "Wi-Fi не восстановился. Подключитесь к Wi-Fi и нажмите «Продолжить».",
+                                    canResume = true,
+                                    keepCache = true
+                                )
+                            }
+                            refreshResolvedTarget(req.host)
+                        } else if (io is UnknownHostException || io is ConnectException || io is NoRouteToHostException) {
+                            // Failed BEFORE any bytes reached the controller: refresh IP/network and retry chunk directly
+                            // (no need to stall 2s + call /api/upload/status on a pre-connect refusal)
+                            consecutiveNoProgress++
+                            if (consecutiveNoProgress >= 5) {
+                                throw TransferFatalException(
+                                    "Потеряна связь с контроллером при передаче ${item.fileName}. Нажмите «Продолжить».",
+                                    canResume = true,
+                                    keepCache = true
+                                )
+                            }
+                            refreshResolvedTarget(req.host)
+                            delay(400L)
+                            emitUploadProgress(item.fileName, "Повтор подключения к контроллеру ($consecutiveNoProgress/5)...")
+                            continue
+                        } else {
+                            // Real in-flight I/O error or timeout: pause 2s and sync exact received offset via /api/upload/status
+                            delay(2_000L)
+                        }
+
+                        // Query GET /api/upload/status ONLY after an actual I/O failure or Wi-Fi drop
+                        val beforeRecoveryOffset = offset
+                        val statusResult = runCatching {
+                            controllerClient.uploadStatus(activeTargetHost, req.port, session, activeWifiNetwork)
+                        }
+                        val statusErr = statusResult.exceptionOrNull()
+
+                        if (statusErr is ControllerApiException && statusErr.httpCode == 404) {
+                            emitUploadProgress(item.fileName, "Восстановление сессии после обрыва...")
                             val restarted = openUploadSessionWithRetry(req, prepared)
                             session = restarted.session
                             activeSessionId = session
@@ -586,130 +803,43 @@ class ProgramTransferService : Service() {
                             for (n in needList) {
                                 receivedByKey[fileKey(n.kind, n.fileName)] = n.offset.coerceIn(0L, n.size)
                             }
-                            fileIdx = -1 // will increment to 0 at end of outer loop
+                            restartOuterLoop = true
                             break
-                        }
-                        409 -> {
-                            if (apiEx.errorCode.equals("Offset mismatch", ignoreCase = true) && apiEx.expectedOffset != null) {
-                                val exp = apiEx.expectedOffset.coerceIn(0L, fileSize)
-                                offset = exp
-                                receivedByKey[key] = exp
-                                consecutiveNoProgress++
-                                if (consecutiveNoProgress > 5) {
-                                    throw TransferFatalException(
-                                        "Постоянное расхождение смещения при передаче ${item.fileName}",
-                                        canResume = true,
-                                        keepCache = true
-                                    )
+                        } else if (statusResult.isSuccess) {
+                            val st = statusResult.getOrThrow()
+                            val matched = st.files.firstOrNull {
+                                it.kind.equals(item.kind, ignoreCase = true) && it.fileName == item.fileName
+                            }
+                            if (matched != null) {
+                                offset = matched.received.coerceIn(0L, fileSize)
+                                receivedByKey[key] = offset
+                                if (offset != readyOffset) {
+                                    readyOffset = -1L
+                                    readyLen = 0
                                 }
+                            }
+                            if (offset > beforeRecoveryOffset) {
+                                consecutiveNoProgress = 0
                             } else {
-                                throw TransferFatalException(
-                                    apiEx.userMessage.ifBlank { "Контроллер занят" },
-                                    canResume = true,
-                                    keepCache = true
-                                )
+                                consecutiveNoProgress++
                             }
+                        } else {
+                            consecutiveNoProgress++
                         }
-                        422 -> {
-                            // SHA256 mismatch on controller -> controller resets received to 0; reset local offset to 0 too
-                            offset = 0L
-                            receivedByKey[key] = 0L
-                            if (shaRetryUsed.contains(key)) {
-                                emitUploadProgress(item.fileName, "Ошибка SHA-256: ${item.fileName}")
-                                throw TransferFatalException(
-                                    apiEx.userMessage.ifBlank { "Ошибка контрольной суммы SHA-256 при передаче ${item.fileName}" },
-                                    canResume = true,
-                                    keepCache = true
-                                )
-                            }
-                            shaRetryUsed.add(key)
-                            emitUploadProgress(item.fileName, "Ошибка SHA-256 — повтор передачи ${item.fileName} с байта 0...")
-                        }
-                        503 -> {
-                            lowMemRetries++
-                            if (lowMemRetries > 3) {
-                                throw TransferFatalException(
-                                    apiEx.userMessage.ifBlank { "Не хватает памяти на контроллере" },
-                                    canResume = true,
-                                    keepCache = true
-                                )
-                            }
-                            emitUploadProgress(item.fileName, "Контроллер освобождает память (повтор через 5 с)...")
-                            delay(5_000L)
-                        }
-                        507 -> {
-                            throw TransferFatalException(formatNoSpaceError(apiEx), canResume = false, keepCache = true)
-                        }
-                        else -> {
-                            throw TransferFatalException(apiEx.userMessage, canResume = true, keepCache = true)
-                        }
-                    }
-                } catch (io: IOException) {
-                    // Network error or 30s timeout:
-                    // If Wi-Fi was turned off, wait for Wi-Fi reconnection (up to 90s) before counting hard retries
-                    if (!NetworkUtils.isWifiConnected(applicationContext)) {
-                        emitUploadProgress(item.fileName, "Wi-Fi отключён — ожидание переподключения...")
-                        val reconnected = waitForWifiIfDisconnected(req.program.name, req.program.fileName)
-                        if (!reconnected) {
+
+                        if (consecutiveNoProgress >= 5) {
                             throw TransferFatalException(
-                                "Wi-Fi не восстановился. Подключитесь к Wi-Fi и нажмите «Продолжить».",
+                                "Потеряна связь с контроллером при передаче ${item.fileName}. Нажмите «Продолжить».",
                                 canResume = true,
                                 keepCache = true
                             )
                         }
-                    } else {
-                        delay(2_000L)
+                        emitUploadProgress(item.fileName, "Повтор передачи ${item.fileName} (попытка $consecutiveNoProgress/5)...")
                     }
-
-                    // Query GET /api/upload/status to check exact received bytes on controller
-                    val beforeRecoveryOffset = offset
-                    val statusResult = runCatching { controllerClient.uploadStatus(req.host, req.port, session) }
-                    val statusErr = statusResult.exceptionOrNull()
-
-                    if (statusErr is ControllerApiException && statusErr.httpCode == 404) {
-                        // Session expired while offline -> reopen via POST /api/upload/start and resume from offset
-                        emitUploadProgress(item.fileName, "Восстановление сессии после обрыва...")
-                        val restarted = openUploadSessionWithRetry(req, prepared)
-                        session = restarted.session
-                        activeSessionId = session
-                        chunkMax = restarted.chunkMax.coerceIn(4096, 2 * 1024 * 1024)
-                        needList = restarted.need
-                        receivedByKey.clear()
-                        for (n in needList) {
-                            receivedByKey[fileKey(n.kind, n.fileName)] = n.offset.coerceIn(0L, n.size)
-                        }
-                        fileIdx = -1
-                        break
-                    } else if (statusResult.isSuccess) {
-                        val st = statusResult.getOrThrow()
-                        val matched = st.files.firstOrNull {
-                            it.kind.equals(item.kind, ignoreCase = true) && it.fileName == item.fileName
-                        }
-                        if (matched != null) {
-                            offset = matched.received.coerceIn(0L, fileSize)
-                            receivedByKey[key] = offset
-                        }
-                        if (offset > beforeRecoveryOffset) {
-                            consecutiveNoProgress = 0
-                        } else {
-                            consecutiveNoProgress++
-                        }
-                    } else {
-                        consecutiveNoProgress++
-                    }
-
-                    if (consecutiveNoProgress >= 5) {
-                        throw TransferFatalException(
-                            "Потеряна связь с контроллером при передаче ${item.fileName}. Нажмите «Продолжить».",
-                            canResume = true,
-                            keepCache = true
-                        )
-                    }
-                    emitUploadProgress(item.fileName, "Повтор передачи ${item.fileName} (попытка $consecutiveNoProgress/5)...")
                 }
             }
 
-            fileIdx++
+            fileIdx = if (restartOuterLoop) 0 else fileIdx + 1
         }
     }
 
@@ -737,7 +867,7 @@ class ProgramTransferService : Service() {
             updateNotificationThrottled("Завершение установки", req.program.name, 100)
 
             try {
-                controllerClient.uploadFinish(req.host, req.port, session)
+                controllerClient.uploadFinish(activeTargetHost, req.port, session, activeWifiNetwork)
                 break
             } catch (apiEx: ControllerApiException) {
                 finishAttempts++
@@ -746,7 +876,6 @@ class ProgramTransferService : Service() {
                 }
                 when {
                     apiEx.httpCode == 404 || (apiEx.httpCode == 409 && apiEx.errorCode.equals("Incomplete", ignoreCase = true)) -> {
-                        // Re-open or finish missing bytes from start response
                         val restarted = openUploadSessionWithRetry(req, prepared)
                         activeSessionId = restarted.session
                         if (restarted.need.isNotEmpty()) {
@@ -762,7 +891,8 @@ class ProgramTransferService : Service() {
                 if (finishAttempts > 3) {
                     throw TransferFatalException("Ошибка завершения установки: ${io.message}", canResume = true, keepCache = true)
                 }
-                delay(2_000L)
+                refreshResolvedTarget(req.host)
+                delay(1_500L)
             }
         }
 
@@ -771,7 +901,9 @@ class ProgramTransferService : Service() {
         while (true) {
             coroutineContext.ensureActive()
             delay(1_200L)
-            val status = runCatching { controllerClient.getStatus(req.host, req.port) }.getOrNull()
+            val status = runCatching {
+                controllerClient.getStatus(activeTargetHost, req.port, activeWifiNetwork)
+            }.getOrNull()
             if (status == null) {
                 statusMisses++
                 if (statusMisses >= 10) {
@@ -816,7 +948,7 @@ class ProgramTransferService : Service() {
         while (System.currentTimeMillis() < deadlineMs) {
             coroutineContext.ensureActive()
             if (NetworkUtils.isWifiConnected(applicationContext)) {
-                delay(1_500L) // give routing table a moment to settle
+                delay(1_500L)
                 return true
             }
             TransferStateHolder.update(
@@ -900,7 +1032,7 @@ class ProgramTransferService : Service() {
             val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "m5seq:upload_wake_lock")?.apply {
                 setReferenceCounted(false)
-                acquire(30 * 60 * 1000L) // 30 min safety cap
+                acquire(30 * 60 * 1000L)
             }
         }
     }
